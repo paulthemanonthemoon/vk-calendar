@@ -1,0 +1,4 @@
+{"ts":"2026-12-21T18:00:00Z","level":"INFO","msg":"scheduler_started jobs=dispatch,sync,digest"}
+{"ts":"2026-12-21T18:01:00Z","level":"INFO","msg":"sync_completed user_id=1 synced=1 planned=2"}
+{"ts":"2026-12-21T18:01:05Z","level":"INFO","msg":"vk_notification_sent user_id=12345 status=sent"}
+{"ts":"2026-12-21T18:02:00Z","level":"INFO","msg":"vk_callback_applied user_id=12345 action=snooze"}
