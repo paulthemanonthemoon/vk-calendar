@@ -72,3 +72,49 @@ def test_sync_preserves_snooze_and_cancel():
     client.post(f"/api/v1/users/{uid}/events/sync", json=events, headers=_headers())
     hist = client.get(f"/api/v1/users/{uid}/history/events", headers=_headers()).json()
     assert hist[0]["status"] == "cancelled"
+
+
+def test_unauthorized_and_snooze_persistence():
+    if settings.api_key:
+        r = client.get("/api/v1/users/1/history/events", headers={"X-API-Key": "wrong"})
+        assert r.status_code == 401
+
+    r = client.post("/api/v1/users", json={
+        "external_id": "u2",
+        "vk_user_id": 67890,
+        "timezone": "UTC",
+        "access_token": "tok",
+    })
+    uid = r.json()["id"]
+
+    start = datetime.now(timezone.utc) + timedelta(hours=2)
+    end = start + timedelta(hours=1)
+    events = [{
+        "external_id": "e2",
+        "title": "Созвон",
+        "start_at": start.isoformat(),
+        "end_at": end.isoformat(),
+        "timezone": "UTC",
+        "status": "confirmed",
+    }]
+
+    client.post(f"/api/v1/users/{uid}/events/sync", json=events, headers=_headers())
+    notif_hist = client.get(f"/api/v1/users/{uid}/history/notifications", headers=_headers()).json()
+    target_id = notif_hist[0]["id"]
+
+    r = client.post("/api/v1/vk/callback", json={
+        "type": "message_new",
+        "secret": settings.vk_secret or None,
+        "object": {
+            "message": {
+                "from_id": 67890,
+                "text": "+10",
+                "reply_message": {"payload_notification_id": target_id},
+            }
+        },
+    })
+    assert r.status_code == 200
+
+    client.post(f"/api/v1/users/{uid}/events/sync", json=events, headers=_headers())
+    after = client.get(f"/api/v1/users/{uid}/history/notifications", headers=_headers()).json()
+    assert any(n["user_reply"] == "+10" and n["status"] == "pending" for n in after)
