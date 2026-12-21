@@ -27,6 +27,7 @@ Swagger UI: `http://127.0.0.1:8000/docs`
 ## Переменные окружения (`.env`)
 | Переменная | Описание |
 | :--- | :--- |
+| `API_KEY` | ключ для защиты пользовательских маршрутов (`X-API-Key`) |
 | `DATABASE_URL` | путь к БД (`sqlite:///./app.db`) |
 | `ENCRYPTION_KEY` | ключ Fernet для шифрования токена |
 | `VK_TOKEN` | токен сообщества VK (если пусто — ошибки пишутся в лог) |
@@ -35,6 +36,7 @@ Swagger UI: `http://127.0.0.1:8000/docs`
 
 ## Основные эндпоинты
 - `POST /api/v1/users` — создать пользователя
+- `POST /api/v1/users/{user_id}/oauth/exchange` — обмен OAuth-кода и сохранение зашифрованного токена
 - `PUT /api/v1/users/{user_id}/settings` — обновить настройки
 - `POST /api/v1/users/{user_id}/events/sync` — синхронизировать события и пересчитать уведомления
 - `GET /api/v1/users/{user_id}/history/events` — история событий
@@ -52,7 +54,7 @@ Swagger UI: `http://127.0.0.1:8000/docs`
 
 ## Файлы для проверки
 - `requests.sh` — примеры `curl`-запросов.
-- `tests/test_logic.py` — тесты логики.
+- `tests/test_api.py` — интеграционные тесты API, авторизации и сохранения переносов/отмен.
 - `artifacts/test_report.md` — отчёт по тестам.
 - `artifacts/sample_logs.log` — пример структурированных логов.
 
@@ -68,3 +70,5 @@ Swagger UI: `http://127.0.0.1:8000/docs`
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
+
+Последний прогон: `7 passed`.
