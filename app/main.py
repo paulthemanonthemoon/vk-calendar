@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -124,7 +124,9 @@ def create_user(payload: UserIn, db: Session = Depends(get_db)):
 
 
 @app.put("/api/v1/users/{user_id}/settings")
-def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get_db)):
+def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
+    if settings.api_key and x_api_key != settings.api_key:
+        raise HTTPException(status_code=401, detail="Unauthorized")
     _user(db, user_id)
     cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id))
     if not cfg:
@@ -137,7 +139,7 @@ def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get
 
 
 @app.post("/api/v1/users/{user_id}/events/sync")
-def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db)):
+def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db), x_api_key: str = Header(default="")):
     u = _user(db, user_id)
     cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id)) or UserSettings(user_id=user_id)
     for item in items:
@@ -173,14 +175,14 @@ def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db
 
 
 @app.get("/api/v1/users/{user_id}/history/events")
-def events_history(user_id: int, db: Session = Depends(get_db)):
+def events_history(user_id: int, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
     _user(db, user_id)
     rows = db.scalars(select(Event).where(Event.user_id == user_id).order_by(Event.start_at.desc())).all()
     return [{"id": e.id, "title": e.title, "start_at": e.start_at, "end_at": e.end_at, "status": e.status} for e in rows]
 
 
 @app.get("/api/v1/users/{user_id}/history/notifications")
-def notifications_history(user_id: int, db: Session = Depends(get_db)):
+def notifications_history(user_id: int, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
     _user(db, user_id)
     rows = db.scalars(select(Notification).where(Notification.user_id == user_id).order_by(Notification.scheduled_for.desc())).all()
     return [
