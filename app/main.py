@@ -109,6 +109,11 @@ def _user(db: Session, user_id: int) -> User:
     return u
 
 
+def _check_api_key(x_api_key: str) -> None:
+    if settings.api_key and x_api_key != settings.api_key:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @app.post("/api/v1/users", status_code=201)
 def create_user(payload: UserIn, db: Session = Depends(get_db)):
     if db.scalar(select(User).where(User.external_id == payload.external_id)):
@@ -125,8 +130,7 @@ def create_user(payload: UserIn, db: Session = Depends(get_db)):
 
 @app.put("/api/v1/users/{user_id}/settings")
 def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
-    if settings.api_key and x_api_key != settings.api_key:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    _check_api_key(x_api_key)
     _user(db, user_id)
     cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id))
     if not cfg:
@@ -140,8 +144,23 @@ def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get
 
 @app.post("/api/v1/users/{user_id}/events/sync")
 def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db), x_api_key: str = Header(default="")):
+    _check_api_key(x_api_key)
     u = _user(db, user_id)
     cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id)) or UserSettings(user_id=user_id)
+
+    preserved_event_ids: set[int] = set()
+    snoozed_by_event: dict[int, datetime] = {}
+
+    for n in db.scalars(select(Notification).where(Notification.user_id == user_id)).all():
+        reply = (n.user_reply or "").strip().lower()
+        if n.status == "cancelled" and reply in {"отмена", "cancel"}:
+            preserved_event_ids.update(n.event_ids or [])
+        elif n.status == "pending" and reply:
+            for eid in (n.event_ids or []):
+                prev = snoozed_by_event.get(eid)
+                if prev is None or n.scheduled_for > prev:
+                    snoozed_by_event[eid] = n.scheduled_for
+
     for item in items:
         ev = db.scalar(select(Event).where(Event.user_id == user_id, Event.external_id == item.external_id))
         if ev is None:
@@ -163,19 +182,31 @@ def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db
             ev.start_at = item.start_at.astimezone(timezone.utc)
             ev.end_at = item.end_at.astimezone(timezone.utc)
             ev.timezone = item.timezone
-            ev.status = item.status
+            if ev.status != "cancelled" or ev.id not in preserved_event_ids:
+                ev.status = item.status
     db.flush()
+
     for n in db.scalars(select(Notification).where(Notification.user_id == user_id, Notification.status == "pending")).all():
-        n.status = "cancelled"
+        if not (n.user_reply or "").strip():
+            n.status = "cancelled"
+
     plan = build_plan(db.scalars(select(Event).where(Event.user_id == user_id)).all(), cfg, u.timezone)
     for p in plan:
-        db.add(Notification(user_id=user_id, kind=p["kind"], event_ids=p["event_ids"], text=p["text"], scheduled_for=p["scheduled_for"]))
+        eids = p["event_ids"] or []
+        if preserved_event_ids.intersection(eids):
+            continue
+        scheduled = p["scheduled_for"]
+        overrides = [snoozed_by_event[eid] for eid in eids if eid in snoozed_by_event]
+        if overrides:
+            scheduled = max(overrides)
+        db.add(Notification(user_id=user_id, kind=p["kind"], event_ids=eids, text=p["text"], scheduled_for=scheduled))
     db.commit()
     return {"synced": len(items), "planned": len(plan)}
 
 
 @app.get("/api/v1/users/{user_id}/history/events")
 def events_history(user_id: int, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
+    _check_api_key(x_api_key)
     _user(db, user_id)
     rows = db.scalars(select(Event).where(Event.user_id == user_id).order_by(Event.start_at.desc())).all()
     return [{"id": e.id, "title": e.title, "start_at": e.start_at, "end_at": e.end_at, "status": e.status} for e in rows]
@@ -183,6 +214,7 @@ def events_history(user_id: int, db: Session = Depends(get_db), x_api_key: str =
 
 @app.get("/api/v1/users/{user_id}/history/notifications")
 def notifications_history(user_id: int, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
+    _check_api_key(x_api_key)
     _user(db, user_id)
     rows = db.scalars(select(Notification).where(Notification.user_id == user_id).order_by(Notification.scheduled_for.desc())).all()
     return [
@@ -202,14 +234,19 @@ async def vk_callback(payload: VKCallbackIn, db: Session = Depends(get_db)):
         user = db.scalar(select(User).where(User.vk_user_id == msg.get("from_id")))
         if not user:
             return "ok"
-        action, new_dt = parse_snooze(msg.get("text", ""), datetime.now(timezone.utc), user.timezone)
+        raw_text = msg.get("text", "")
+        action, new_dt = parse_snooze(raw_text, datetime.now(timezone.utc), user.timezone)
         if action == "ignored":
             return "ok"
         last = db.scalar(select(Notification).where(Notification.user_id == user.id).order_by(Notification.id.desc()))
         if last:
-            last.user_reply = msg.get("text", "")
+            last.user_reply = raw_text
             if action == "cancel":
                 last.status = "cancelled"
+                for eid in (last.event_ids or []):
+                    ev = db.get(Event, eid)
+                    if ev and ev.user_id == user.id:
+                        ev.status = "cancelled"
                 reply = "Напоминание отменено."
             else:
                 last.scheduled_for = new_dt
