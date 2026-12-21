@@ -1,0 +1,221 @@
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from fastapi import Depends, FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from app.clients import send_vk
+from app.config import settings
+from app.db import Base, SessionLocal, encrypt, engine, get_db
+from app.logic import build_digest, build_plan, parse_snooze
+from app.models import CalendarConnection, Event, JobState, Notification, User, UserSettings
+
+logging.basicConfig(level=logging.INFO, format='{"ts":"%(asctime)s","level":"%(levelname)s","msg":"%(message)s"}')
+
+
+class UserIn(BaseModel):
+    external_id: str
+    vk_user_id: int = Field(gt=0)
+    timezone: str = "Europe/Moscow"
+    access_token: str = "token"
+
+
+class SettingsIn(BaseModel):
+    intervals: list[int] = Field(min_length=3)
+    quiet_start: str = Field(pattern=r"^\d{2}:\d{2}$")
+    quiet_end: str = Field(pattern=r"^\d{2}:\d{2}$")
+    keywords: list[str] = Field(default_factory=list)
+    group_enabled: bool = True
+    group_window_min: int = Field(ge=15, le=720)
+    digest_enabled: bool = True
+
+
+class EventIn(BaseModel):
+    external_id: str
+    title: str
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    start_at: datetime
+    end_at: datetime
+    timezone: str = "Europe/Moscow"
+    status: str = "confirmed"
+
+
+class VKCallbackIn(BaseModel):
+    type: str
+    secret: str | None = None
+    object: dict = Field(default_factory=dict)
+
+
+async def run_weekly_digests():
+    db = SessionLocal()
+    try:
+        now = datetime.now(timezone.utc)
+        for user in db.scalars(select(User)).all():
+            cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user.id))
+            if not cfg or not cfg.digest_enabled:
+                continue
+            local = now.astimezone(ZoneInfo(user.timezone))
+            y, w, _ = local.isocalendar()
+            period = f"{y}-W{w:02d}"
+            state = db.get(JobState, f"digest_{user.id}")
+            if state and state.last_period == period:
+                continue
+            if (local.hour, local.minute) < (settings.digest_hour, settings.digest_minute) and state is None:
+                continue
+            events = db.scalars(select(Event).where(Event.user_id == user.id)).all()
+            text = build_digest(events, cfg.keywords or [], now, user.timezone)
+            n = Notification(user_id=user.id, kind="digest", event_ids=[e.id for e in events], text=text, scheduled_for=now)
+            db.add(n)
+            db.flush()
+            try:
+                await send_vk(user.vk_user_id, text, db)
+                n.status = "sent"
+                n.sent_at = now
+            except Exception as e:
+                n.status = "failed"
+                n.error = str(e)
+            if state:
+                state.last_period = period
+            else:
+                db.add(JobState(name=f"digest_{user.id}", last_period=period))
+            db.commit()
+    finally:
+        db.close()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    scheduler = AsyncIOScheduler(timezone="UTC")
+    scheduler.add_job(run_weekly_digests, "interval", minutes=15, id="digest", replace_existing=True)
+    scheduler.start()
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
+
+
+app = FastAPI(title="VK Calendar Notifier", version="1.0.0", lifespan=lifespan)
+
+
+def _user(db: Session, user_id: int) -> User:
+    u = db.get(User, user_id)
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    return u
+
+
+@app.post("/api/v1/users", status_code=201)
+def create_user(payload: UserIn, db: Session = Depends(get_db)):
+    if db.scalar(select(User).where(User.external_id == payload.external_id)):
+        raise HTTPException(status_code=409, detail="User exists")
+    u = User(external_id=payload.external_id, vk_user_id=payload.vk_user_id, timezone=payload.timezone)
+    db.add(u)
+    db.flush()
+    db.add(UserSettings(user_id=u.id))
+    db.add(CalendarConnection(user_id=u.id, encrypted_token=encrypt(payload.access_token)))
+    db.commit()
+    db.refresh(u)
+    return {"id": u.id, "external_id": u.external_id, "vk_user_id": u.vk_user_id, "timezone": u.timezone}
+
+
+@app.put("/api/v1/users/{user_id}/settings")
+def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get_db)):
+    _user(db, user_id)
+    cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id))
+    if not cfg:
+        cfg = UserSettings(user_id=user_id)
+        db.add(cfg)
+    for k, v in payload.model_dump().items():
+        setattr(cfg, k, v)
+    db.commit()
+    return {"status": "ok"}
+
+
+@app.post("/api/v1/users/{user_id}/events/sync")
+def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db)):
+    u = _user(db, user_id)
+    cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id)) or UserSettings(user_id=user_id)
+    for item in items:
+        ev = db.scalar(select(Event).where(Event.user_id == user_id, Event.external_id == item.external_id))
+        if ev is None:
+            db.add(Event(
+                user_id=user_id,
+                external_id=item.external_id,
+                title=item.title,
+                description=item.description,
+                tags=item.tags,
+                start_at=item.start_at.astimezone(timezone.utc),
+                end_at=item.end_at.astimezone(timezone.utc),
+                timezone=item.timezone,
+                status=item.status,
+            ))
+        else:
+            ev.title = item.title
+            ev.description = item.description
+            ev.tags = item.tags
+            ev.start_at = item.start_at.astimezone(timezone.utc)
+            ev.end_at = item.end_at.astimezone(timezone.utc)
+            ev.timezone = item.timezone
+            ev.status = item.status
+    db.flush()
+    for n in db.scalars(select(Notification).where(Notification.user_id == user_id, Notification.status == "pending")).all():
+        n.status = "cancelled"
+    plan = build_plan(db.scalars(select(Event).where(Event.user_id == user_id)).all(), cfg, u.timezone)
+    for p in plan:
+        db.add(Notification(user_id=user_id, kind=p["kind"], event_ids=p["event_ids"], text=p["text"], scheduled_for=p["scheduled_for"]))
+    db.commit()
+    return {"synced": len(items), "planned": len(plan)}
+
+
+@app.get("/api/v1/users/{user_id}/history/events")
+def events_history(user_id: int, db: Session = Depends(get_db)):
+    _user(db, user_id)
+    rows = db.scalars(select(Event).where(Event.user_id == user_id).order_by(Event.start_at.desc())).all()
+    return [{"id": e.id, "title": e.title, "start_at": e.start_at, "end_at": e.end_at, "status": e.status} for e in rows]
+
+
+@app.get("/api/v1/users/{user_id}/history/notifications")
+def notifications_history(user_id: int, db: Session = Depends(get_db)):
+    _user(db, user_id)
+    rows = db.scalars(select(Notification).where(Notification.user_id == user_id).order_by(Notification.scheduled_for.desc())).all()
+    return [
+        {"id": n.id, "kind": n.kind, "status": n.status, "scheduled_for": n.scheduled_for, "text": n.text, "user_reply": n.user_reply}
+        for n in rows
+    ]
+
+
+@app.post("/api/v1/vk/callback")
+async def vk_callback(payload: VKCallbackIn, db: Session = Depends(get_db)):
+    if settings.vk_secret and payload.secret != settings.vk_secret:
+        raise HTTPException(status_code=403, detail="Invalid secret")
+    if payload.type == "confirmation":
+        return settings.vk_confirmation_code
+    if payload.type == "message_new":
+        msg = payload.object.get("message", {})
+        user = db.scalar(select(User).where(User.vk_user_id == msg.get("from_id")))
+        if not user:
+            return "ok"
+        action, new_dt = parse_snooze(msg.get("text", ""), datetime.now(timezone.utc), user.timezone)
+        if action == "ignored":
+            return "ok"
+        last = db.scalar(select(Notification).where(Notification.user_id == user.id).order_by(Notification.id.desc()))
+        if last:
+            last.user_reply = msg.get("text", "")
+            if action == "cancel":
+                last.status = "cancelled"
+                reply = "Напоминание отменено."
+            else:
+                last.scheduled_for = new_dt
+                last.status = "pending"
+                reply = f"Отложено до {new_dt.isoformat()}."
+            db.commit()
+            try:
+                await send_vk(user.vk_user_id, reply, db)
+            except Exception:
+                pass
+    return "ok"
