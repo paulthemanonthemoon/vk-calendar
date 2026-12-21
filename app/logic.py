@@ -91,34 +91,49 @@ def build_plan(events: list[Event], cfg: UserSettings, tz: str) -> list[dict]:
         return plan
 
     win = timedelta(minutes=cfg.group_window_min)
+    by_event: dict[int, tuple[Event, list[datetime]]] = {}
+    for ev, dt in items:
+        by_event.setdefault(ev.id, (ev, []))[1].append(dt)
+
+    first_items = sorted(
+        [(ev, min(dts)) for ev, dts in by_event.values()],
+        key=lambda x: (x[1], x[0].start_at),
+    )
+
     groups: list[list[tuple[Event, datetime]]] = []
-    for item in items:
+    for item in first_items:
         if groups and item[1] - groups[-1][0][1] <= win:
             groups[-1].append(item)
         else:
             groups.append([item])
 
     for g in groups:
-        uniq = {ev.id: ev for ev, _ in g}
         dt = min(d for _, d in g)
-        if len(uniq) == 1:
-            ev = next(iter(uniq.values()))
+        if len(g) == 1:
+            ev, _ = g[0]
             text = f"{ev.start_at.astimezone(z).strftime('%H:%M')} — {ev.title}"
             kind = "single"
         else:
-            lines = [f"{e.start_at.astimezone(z).strftime('%H:%M')} — {e.title}" for e in sorted(uniq.values(), key=lambda x: x.start_at)]
+            lines = [
+                f"{e.start_at.astimezone(z).strftime('%H:%M')} — {e.title}"
+                for e, _ in sorted(g, key=lambda x: x[0].start_at)
+            ]
             text = "Сводка:\n" + "\n".join(lines)
             kind = "group"
-        plan.append({"kind": kind, "event_ids": sorted(uniq.keys()), "scheduled_for": dt, "text": text})
+        plan.append({
+            "kind": kind,
+            "event_ids": sorted(e.id for e, _ in g),
+            "scheduled_for": dt,
+            "text": text,
+        })
     return plan
 
-
-from datetime import timezone
 
 def _as_tz(dt: datetime, tz: ZoneInfo) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc).astimezone(tz)
     return dt.astimezone(tz)
+
 
 def build_digest(events: list[Event], keywords: list[str], now: datetime, tz: str) -> str:
     z = ZoneInfo(tz)
