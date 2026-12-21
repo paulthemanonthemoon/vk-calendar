@@ -7,7 +7,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.clients import send_vk
+from app.clients import exchange_oauth_code, fetch_external_events, send_vk
 from app.config import settings
 from app.db import Base, SessionLocal, encrypt, engine, get_db
 from app.logic import build_digest, build_plan, parse_snooze
@@ -21,6 +21,11 @@ class UserIn(BaseModel):
     vk_user_id: int = Field(gt=0)
     timezone: str = "Europe/Moscow"
     access_token: str = "token"
+
+
+class OAuthExchangeIn(BaseModel):
+    code: str
+    redirect_uri: str = "http://127.0.0.1:8000/oauth/callback"
 
 
 class SettingsIn(BaseModel):
@@ -50,6 +55,116 @@ class VKCallbackIn(BaseModel):
     object: dict = Field(default_factory=dict)
 
 
+def _check_api_key(x_api_key: str) -> None:
+    if settings.api_key and x_api_key != settings.api_key:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _apply_sync_events(db: Session, user: User, items: list[EventIn]) -> tuple[int, int]:
+    cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user.id)) or UserSettings(user_id=user.id)
+
+    preserved_event_ids: set[int] = set()
+    snoozed_by_event: dict[int, datetime] = {}
+
+    for n in db.scalars(select(Notification).where(Notification.user_id == user.id)).all():
+        reply = (n.user_reply or "").strip().lower()
+        if n.status == "cancelled" and reply in {"отмена", "cancel"}:
+            preserved_event_ids.update(n.event_ids or [])
+        elif n.status == "pending" and reply:
+            for eid in (n.event_ids or []):
+                prev = snoozed_by_event.get(eid)
+                if prev is None or n.scheduled_for > prev:
+                    snoozed_by_event[eid] = n.scheduled_for
+
+    for item in items:
+        ev = db.scalar(select(Event).where(Event.user_id == user.id, Event.external_id == item.external_id))
+        if ev is None:
+            db.add(Event(
+                user_id=user.id,
+                external_id=item.external_id,
+                title=item.title,
+                description=item.description,
+                tags=item.tags,
+                start_at=item.start_at.astimezone(timezone.utc),
+                end_at=item.end_at.astimezone(timezone.utc),
+                timezone=item.timezone,
+                status=item.status,
+            ))
+        else:
+            ev.title = item.title
+            ev.description = item.description
+            ev.tags = item.tags
+            ev.start_at = item.start_at.astimezone(timezone.utc)
+            ev.end_at = item.end_at.astimezone(timezone.utc)
+            ev.timezone = item.timezone
+            if ev.status != "cancelled" or ev.id not in preserved_event_ids:
+                ev.status = item.status
+    db.flush()
+
+    for n in db.scalars(select(Notification).where(Notification.user_id == user.id, Notification.status == "pending")).all():
+        if not (n.user_reply or "").strip():
+            n.status = "cancelled"
+
+    plan = build_plan(db.scalars(select(Event).where(Event.user_id == user.id)).all(), cfg, user.timezone)
+    planned_count = 0
+    for p in plan:
+        eids = p["event_ids"] or []
+        if preserved_event_ids.intersection(eids):
+            continue
+        scheduled = p["scheduled_for"]
+        overrides = [snoozed_by_event[eid] for eid in eids if eid in snoozed_by_event]
+        if overrides:
+            scheduled = max(overrides)
+        db.add(Notification(user_id=user.id, kind=p["kind"], event_ids=eids, text=p["text"], scheduled_for=scheduled))
+        planned_count += 1
+    db.commit()
+    return len(items), planned_count
+
+
+async def dispatch_pending_notifications():
+    db = SessionLocal()
+    try:
+        now = datetime.now(timezone.utc)
+        pending = db.scalars(
+            select(Notification)
+            .where(Notification.status == "pending", Notification.scheduled_for <= now)
+            .order_by(Notification.scheduled_for.asc(), Notification.id.asc())
+        ).all()
+        for n in pending:
+            user = db.get(User, n.user_id)
+            if not user:
+                continue
+            try:
+                await send_vk(user.vk_user_id, n.text, db)
+                n.status = "sent"
+                n.sent_at = now
+                n.error = None
+            except Exception as exc:
+                n.status = "failed"
+                n.error = str(exc)
+            db.commit()
+    finally:
+        db.close()
+
+
+async def run_periodic_sync():
+    db = SessionLocal()
+    try:
+        for user in db.scalars(select(User)).all():
+            conn = db.scalar(select(CalendarConnection).where(CalendarConnection.user_id == user.id))
+            if not conn or not conn.encrypted_token:
+                continue
+            raw_items = await fetch_external_events(conn.encrypted_token, conn.last_synced_at)
+            if not raw_items:
+                continue
+            parsed = [EventIn.model_validate(x) for x in raw_items]
+            _apply_sync_events(db, user, parsed)
+            conn.last_synced_at = datetime.now(timezone.utc)
+            db.commit()
+    finally:
+        db.close()
+
+
 async def run_weekly_digests():
     db = SessionLocal()
     try:
@@ -75,6 +190,7 @@ async def run_weekly_digests():
                 await send_vk(user.vk_user_id, text, db)
                 n.status = "sent"
                 n.sent_at = now
+                n.error = None
             except Exception as e:
                 n.status = "failed"
                 n.error = str(e)
@@ -91,6 +207,8 @@ async def run_weekly_digests():
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     scheduler = AsyncIOScheduler(timezone="UTC")
+    scheduler.add_job(dispatch_pending_notifications, "interval", minutes=1, id="dispatch", replace_existing=True)
+    scheduler.add_job(run_periodic_sync, "interval", minutes=15, id="sync", replace_existing=True)
     scheduler.add_job(run_weekly_digests, "interval", minutes=15, id="digest", replace_existing=True)
     scheduler.start()
     try:
@@ -109,11 +227,6 @@ def _user(db: Session, user_id: int) -> User:
     return u
 
 
-def _check_api_key(x_api_key: str) -> None:
-    if settings.api_key and x_api_key != settings.api_key:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-
 @app.post("/api/v1/users", status_code=201)
 def create_user(payload: UserIn, db: Session = Depends(get_db)):
     if db.scalar(select(User).where(User.external_id == payload.external_id)):
@@ -126,6 +239,21 @@ def create_user(payload: UserIn, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(u)
     return {"id": u.id, "external_id": u.external_id, "vk_user_id": u.vk_user_id, "timezone": u.timezone}
+
+
+@app.post("/api/v1/users/{user_id}/oauth/exchange")
+async def oauth_exchange(user_id: int, payload: OAuthExchangeIn, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
+    _check_api_key(x_api_key)
+    u = _user(db, user_id)
+    tokens = await exchange_oauth_code(payload.code, payload.redirect_uri)
+    conn = db.scalar(select(CalendarConnection).where(CalendarConnection.user_id == u.id))
+    if not conn:
+        conn = CalendarConnection(user_id=u.id, encrypted_token=encrypt(tokens["access_token"]))
+        db.add(conn)
+    else:
+        conn.encrypted_token = encrypt(tokens["access_token"])
+    db.commit()
+    return {"status": "ok"}
 
 
 @app.put("/api/v1/users/{user_id}/settings")
@@ -146,62 +274,8 @@ def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get
 def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db), x_api_key: str = Header(default="")):
     _check_api_key(x_api_key)
     u = _user(db, user_id)
-    cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id)) or UserSettings(user_id=user_id)
-
-    preserved_event_ids: set[int] = set()
-    snoozed_by_event: dict[int, datetime] = {}
-
-    for n in db.scalars(select(Notification).where(Notification.user_id == user_id)).all():
-        reply = (n.user_reply or "").strip().lower()
-        if n.status == "cancelled" and reply in {"отмена", "cancel"}:
-            preserved_event_ids.update(n.event_ids or [])
-        elif n.status == "pending" and reply:
-            for eid in (n.event_ids or []):
-                prev = snoozed_by_event.get(eid)
-                if prev is None or n.scheduled_for > prev:
-                    snoozed_by_event[eid] = n.scheduled_for
-
-    for item in items:
-        ev = db.scalar(select(Event).where(Event.user_id == user_id, Event.external_id == item.external_id))
-        if ev is None:
-            db.add(Event(
-                user_id=user_id,
-                external_id=item.external_id,
-                title=item.title,
-                description=item.description,
-                tags=item.tags,
-                start_at=item.start_at.astimezone(timezone.utc),
-                end_at=item.end_at.astimezone(timezone.utc),
-                timezone=item.timezone,
-                status=item.status,
-            ))
-        else:
-            ev.title = item.title
-            ev.description = item.description
-            ev.tags = item.tags
-            ev.start_at = item.start_at.astimezone(timezone.utc)
-            ev.end_at = item.end_at.astimezone(timezone.utc)
-            ev.timezone = item.timezone
-            if ev.status != "cancelled" or ev.id not in preserved_event_ids:
-                ev.status = item.status
-    db.flush()
-
-    for n in db.scalars(select(Notification).where(Notification.user_id == user_id, Notification.status == "pending")).all():
-        if not (n.user_reply or "").strip():
-            n.status = "cancelled"
-
-    plan = build_plan(db.scalars(select(Event).where(Event.user_id == user_id)).all(), cfg, u.timezone)
-    for p in plan:
-        eids = p["event_ids"] or []
-        if preserved_event_ids.intersection(eids):
-            continue
-        scheduled = p["scheduled_for"]
-        overrides = [snoozed_by_event[eid] for eid in eids if eid in snoozed_by_event]
-        if overrides:
-            scheduled = max(overrides)
-        db.add(Notification(user_id=user_id, kind=p["kind"], event_ids=eids, text=p["text"], scheduled_for=scheduled))
-    db.commit()
-    return {"synced": len(items), "planned": len(plan)}
+    synced, planned = _apply_sync_events(db, u, items)
+    return {"synced": synced, "planned": planned}
 
 
 @app.get("/api/v1/users/{user_id}/history/events")
@@ -238,19 +312,27 @@ async def vk_callback(payload: VKCallbackIn, db: Session = Depends(get_db)):
         action, new_dt = parse_snooze(raw_text, datetime.now(timezone.utc), user.timezone)
         if action == "ignored":
             return "ok"
-        last = db.scalar(select(Notification).where(Notification.user_id == user.id).order_by(Notification.id.desc()))
-        if last:
-            last.user_reply = raw_text
+        reply_msg = msg.get("reply_message") or {}
+        target_id = reply_msg.get("payload_notification_id") or msg.get("notification_id")
+        target = db.get(Notification, target_id) if target_id else None
+        if not target or target.user_id != user.id:
+            target = db.scalar(
+                select(Notification)
+                .where(Notification.user_id == user.id, Notification.status.in_(["sent", "pending"]))
+                .order_by(Notification.id.desc())
+            )
+        if target:
+            target.user_reply = raw_text
             if action == "cancel":
-                last.status = "cancelled"
-                for eid in (last.event_ids or []):
+                target.status = "cancelled"
+                for eid in (target.event_ids or []):
                     ev = db.get(Event, eid)
                     if ev and ev.user_id == user.id:
                         ev.status = "cancelled"
                 reply = "Напоминание отменено."
             else:
-                last.scheduled_for = new_dt
-                last.status = "pending"
+                target.scheduled_for = new_dt
+                target.status = "pending"
                 reply = f"Отложено до {new_dt.isoformat()}."
             db.commit()
             try:
