@@ -118,3 +118,17 @@ def test_unauthorized_and_snooze_persistence():
     client.post(f"/api/v1/users/{uid}/events/sync", json=events, headers=_headers())
     after = client.get(f"/api/v1/users/{uid}/history/notifications", headers=_headers()).json()
     assert any(n["user_reply"] == "+10" and n["status"] == "pending" for n in after)
+
+def test_forbidden_cross_user_access():
+    r = client.post("/api/v1/users", json={
+        "external_id": "u3",
+        "vk_user_id": 11111,
+        "timezone": "UTC",
+        "access_token": "tok",
+    })
+    uid = r.json()["id"]
+
+    headers = _headers()
+    headers["X-User-ID"] = str(uid + 999)
+    res = client.get(f"/api/v1/users/{uid}/history/events", headers=headers)
+    assert res.status_code == 403

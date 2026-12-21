@@ -60,6 +60,12 @@ def _check_api_key(x_api_key: str) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
+def _check_user_access(user_id: int, x_api_key: str, x_user_id: str) -> None:
+    _check_api_key(x_api_key)
+    if x_user_id and x_user_id != str(user_id):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
 def _apply_sync_events(db: Session, user: User, items: list[EventIn]) -> tuple[int, int]:
     cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user.id)) or UserSettings(user_id=user.id)
 
@@ -242,8 +248,14 @@ def create_user(payload: UserIn, db: Session = Depends(get_db)):
 
 
 @app.post("/api/v1/users/{user_id}/oauth/exchange")
-async def oauth_exchange(user_id: int, payload: OAuthExchangeIn, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
-    _check_api_key(x_api_key)
+async def oauth_exchange(
+    user_id: int,
+    payload: OAuthExchangeIn,
+    db: Session = Depends(get_db),
+    x_api_key: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+):
+    _check_user_access(user_id, x_api_key, x_user_id)
     u = _user(db, user_id)
     tokens = await exchange_oauth_code(payload.code, payload.redirect_uri)
     conn = db.scalar(select(CalendarConnection).where(CalendarConnection.user_id == u.id))
@@ -257,8 +269,14 @@ async def oauth_exchange(user_id: int, payload: OAuthExchangeIn, db: Session = D
 
 
 @app.put("/api/v1/users/{user_id}/settings")
-def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
-    _check_api_key(x_api_key)
+def update_settings(
+    user_id: int,
+    payload: SettingsIn,
+    db: Session = Depends(get_db),
+    x_api_key: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+):
+    _check_user_access(user_id, x_api_key, x_user_id)
     _user(db, user_id)
     cfg = db.scalar(select(UserSettings).where(UserSettings.user_id == user_id))
     if not cfg:
@@ -271,24 +289,40 @@ def update_settings(user_id: int, payload: SettingsIn, db: Session = Depends(get
 
 
 @app.post("/api/v1/users/{user_id}/events/sync")
-def sync_events(user_id: int, items: list[EventIn], db: Session = Depends(get_db), x_api_key: str = Header(default="")):
-    _check_api_key(x_api_key)
+def sync_events(
+    user_id: int,
+    items: list[EventIn],
+    db: Session = Depends(get_db),
+    x_api_key: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+):
+    _check_user_access(user_id, x_api_key, x_user_id)
     u = _user(db, user_id)
     synced, planned = _apply_sync_events(db, u, items)
     return {"synced": synced, "planned": planned}
 
 
 @app.get("/api/v1/users/{user_id}/history/events")
-def events_history(user_id: int, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
-    _check_api_key(x_api_key)
+def events_history(
+    user_id: int,
+    db: Session = Depends(get_db),
+    x_api_key: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+):
+    _check_user_access(user_id, x_api_key, x_user_id)
     _user(db, user_id)
     rows = db.scalars(select(Event).where(Event.user_id == user_id).order_by(Event.start_at.desc())).all()
     return [{"id": e.id, "title": e.title, "start_at": e.start_at, "end_at": e.end_at, "status": e.status} for e in rows]
 
 
 @app.get("/api/v1/users/{user_id}/history/notifications")
-def notifications_history(user_id: int, db: Session = Depends(get_db), x_api_key: str = Header(default="")):
-    _check_api_key(x_api_key)
+def notifications_history(
+    user_id: int,
+    db: Session = Depends(get_db),
+    x_api_key: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+):
+    _check_user_access(user_id, x_api_key, x_user_id)
     _user(db, user_id)
     rows = db.scalars(select(Notification).where(Notification.user_id == user_id).order_by(Notification.scheduled_for.desc())).all()
     return [
